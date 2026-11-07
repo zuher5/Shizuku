@@ -65,6 +65,7 @@ object WatchdogManager {
 
     private val initialized = AtomicBoolean(false)
     private val restartInProgress = AtomicBoolean(false)
+    private val restartStartTimeMs = AtomicLong(0L)
     private val recoveryScheduled = AtomicBoolean(false)
     private val userStopRequested = AtomicBoolean(false)
     private val recoveryAttempts = AtomicInteger(0)
@@ -93,8 +94,7 @@ object WatchdogManager {
             ShizukuStateMachine.onStopRequested()
             runCatching { Shizuku.exit() }
         } else {
-            expectedDeathDeadlineMillis.set(0L)
-            recoveryAttempts.set(0)
+            onServerRecovered()
         }
     }
 
@@ -166,8 +166,20 @@ object WatchdogManager {
     fun clearUserStopRequest(context: Context? = null) {
         setUserStopRequested(false)
         clearExpectedDeath()
-        recoveryAttempts.set(0)
+        onServerRecovered()
         context?.let { reconcileService(it) }
+    }
+
+    /**
+     * Resets all recovery backoff and in-progress state when the server is
+     * confirmed running (either via binder received or supervisor respawn).
+     */
+    fun onServerRecovered() {
+        expectedDeathDeadlineMillis.set(0L)
+        recoveryAttempts.set(0)
+        lastRestartAttemptMs.set(0L)
+        restartStartTimeMs.set(0L)
+        restartInProgress.set(false)
     }
 
     fun reconcileService(context: Context) {
@@ -211,9 +223,9 @@ object WatchdogManager {
             logd("Watchdog: %s, but the user stopped the server", reason)
             return
         }
-        if (isRestartInProgress()) return
         if (Shizuku.pingBinder()) {
             // Nothing to recover; the binder arriving has already reset the cap.
+            onServerRecovered()
             return
         }
 
@@ -222,6 +234,19 @@ object WatchdogManager {
         // the ladder starts over rather than resuming where it stopped.
         recoveryAttempts.set(0)
         lastRestartAttemptMs.set(0L)
+
+        // If a restart was somehow marked in progress from long ago (>45s), un-wedge it
+        // so the new wake opportunity is not missed.
+        if (restartInProgress.get()) {
+            val startMs = restartStartTimeMs.get()
+            val duration = if (startMs > 0L) SystemClock.elapsedRealtime() - startMs else Long.MAX_VALUE
+            if (duration > 45_000L) {
+                logw("Watchdog: un-wedging restartInProgress after ${duration}ms on $reason")
+                restartInProgress.set(false)
+                restartStartTimeMs.set(0L)
+            }
+        }
+
         attemptRestart(app)
     }
 
@@ -238,6 +263,17 @@ object WatchdogManager {
      */
     fun tryAdmitRestart(): WatchdogPolicy.AdmissionResult {
         synchronized(admissionLock) {
+            // Un-wedge restartInProgress if running longer than 45s
+            if (restartInProgress.get()) {
+                val startMs = restartStartTimeMs.get()
+                val duration = if (startMs > 0L) SystemClock.elapsedRealtime() - startMs else Long.MAX_VALUE
+                if (duration > 45_000L) {
+                    logw("Watchdog: clearing wedged restartInProgress flag (${duration}ms)")
+                    restartInProgress.set(false)
+                    restartStartTimeMs.set(0L)
+                }
+            }
+
             val result = WatchdogPolicy.evaluateAdmission(
                 isEnabled = isEnabled(),
                 isUserStopRequested = isUserStopRequested(),
@@ -254,7 +290,9 @@ object WatchdogManager {
                 if (!restartInProgress.compareAndSet(false, true)) {
                     return WatchdogPolicy.AdmissionResult.Skipped("already in progress")
                 }
-                lastRestartAttemptMs.set(SystemClock.elapsedRealtime())
+                val now = SystemClock.elapsedRealtime()
+                restartStartTimeMs.set(now)
+                lastRestartAttemptMs.set(now)
             }
             return result
         }
@@ -364,7 +402,7 @@ object WatchdogManager {
                             val health = verifyHealth()
                             if (health.healthy) {
                                 logi("Watchdog: recovery succeeded")
-                                recoveryAttempts.set(0)
+                                onServerRecovered()
                                 return@launch
                             }
                             logw("Watchdog: unhealthy after restart (${health.reason})")
@@ -385,6 +423,7 @@ object WatchdogManager {
                         logw("Watchdog: recovery failed with exception (attempt $newAttempts/$MAX_RECOVERY_ATTEMPTS): ${t.message}")
                     } finally {
                         restartInProgress.set(false)
+                        restartStartTimeMs.set(0L)
                     }
                 }
             }

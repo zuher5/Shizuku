@@ -66,6 +66,9 @@ object ShizukuStateMachine {
         } while (!state.compareAndSet(oldState, newState))
 
         Log.i(TAG, "State transition: $oldState -> $newState")
+        if (newState == State.RUNNING) {
+            WatchdogManager.onServerRecovered()
+        }
         // Iterate over a snapshot so a listener that adds or removes listeners
         // cannot disturb this notification.
         java.util.ArrayList<(State) -> Unit>().apply {

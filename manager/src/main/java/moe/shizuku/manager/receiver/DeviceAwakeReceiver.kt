@@ -3,6 +3,7 @@ package moe.shizuku.manager.receiver
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import moe.shizuku.manager.ShizukuSettings
 import moe.shizuku.manager.ktx.logi
 import moe.shizuku.manager.service.WatchdogManager
@@ -17,8 +18,14 @@ import moe.shizuku.manager.service.WatchdogService
  * actually start anything - the attempt ladder starts over. Without this, an
  * exhausted watchdog stays silent until the app is opened by hand.
  *
- * Registered for `USER_PRESENT` and `BOOT_COMPLETED`-adjacent wake actions only;
- * it starts no work of its own beyond asking the watchdog to re-check.
+ * Registered for:
+ * - `USER_PRESENT`: device unlocked by the user.
+ * - `SCREEN_ON`: screen lit up (catches cases where no lock screen is set).
+ * - `MY_PACKAGE_REPLACED`: app updated.
+ * - `DEVICE_IDLE_MODE_CHANGED`: best signal for exiting Doze; fired even when
+ *   the screen stays off, so it catches the long-idle case.
+ *
+ * It starts no work of its own beyond asking the watchdog to re-check.
  */
 class DeviceAwakeReceiver : BroadcastReceiver() {
 
@@ -27,6 +34,15 @@ class DeviceAwakeReceiver : BroadcastReceiver() {
             Intent.ACTION_USER_PRESENT -> "device unlocked"
             Intent.ACTION_SCREEN_ON -> "screen on"
             Intent.ACTION_MY_PACKAGE_REPLACED -> "app updated"
+            "android.os.action.DEVICE_IDLE_MODE_CHANGED" -> {
+                // Only act when the device is *exiting* idle mode (Doze ended).
+                val pm = context.getSystemService(PowerManager::class.java)
+                if (pm?.isDeviceIdleMode == false) "exited doze" else return
+            }
+            "android.os.action.POWER_SAVE_MODE_CHANGED" -> {
+                val pm = context.getSystemService(PowerManager::class.java)
+                if (pm?.isPowerSaveMode == false) "power save disabled" else return
+            }
             else -> return
         }
 

@@ -5,13 +5,17 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +33,7 @@ import moe.shizuku.manager.ktx.logi
 import moe.shizuku.manager.ktx.logw
 import moe.shizuku.manager.utils.SettingsPage
 import moe.shizuku.manager.utils.ShizukuStateMachine
+import moe.shizuku.manager.worker.WatchdogHeartbeatWorker
 
 /**
  * Foreground service that watches the Shizuku server.
@@ -39,7 +44,8 @@ import moe.shizuku.manager.utils.ShizukuStateMachine
 class WatchdogService : Service() {
 
     private val serviceJob = SupervisorJob()
-    private val serviceScope = CoroutineScope(Dispatchers.Default + serviceJob)
+    // IO dispatcher: not frozen by the VM during doze the way Default can be.
+    private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
     private var healthCheckJob: Job? = null
 
     private val healthCheckIntervalMs = 30_000L
@@ -54,11 +60,51 @@ class WatchdogService : Service() {
         }
     }
 
+    /**
+     * Dynamic awake receiver.  ACTION_SCREEN_ON cannot be received via manifest
+     * on Android 8+, so while this service is running we listen for screen on
+     * and doze exit directly.
+     */
+    private val awakeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_ON -> {
+                    WatchdogManager.onDeviceAwake(context.applicationContext, "screen on (dynamic)")
+                }
+                "android.os.action.DEVICE_IDLE_MODE_CHANGED" -> {
+                    val pm = context.getSystemService(PowerManager::class.java)
+                    if (pm?.isDeviceIdleMode == false) {
+                        WatchdogManager.onDeviceAwake(context.applicationContext, "exited doze (dynamic)")
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         isRunning.set(true)
         WatchdogManager.init(applicationContext)
         ShizukuStateMachine.addListener(stateListener)
+
+        val awakeFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction("android.os.action.DEVICE_IDLE_MODE_CHANGED")
+        }
+        val receiverFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.RECEIVER_EXPORTED
+        } else {
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        }
+        try {
+            ContextCompat.registerReceiver(this, awakeReceiver, awakeFilter, receiverFlags)
+        } catch (e: Exception) {
+            logw("WatchdogService: failed to register dynamic awake receiver: ${e.message}")
+        }
+
+        // Enroll the periodic safety net.  WorkManager survives OEM process
+        // killers more reliably than a foreground service alone.
+        WatchdogHeartbeatWorker.enqueue(applicationContext)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -84,10 +130,17 @@ class WatchdogService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(awakeReceiver) }
         ShizukuStateMachine.removeListener(stateListener)
         stopHealthCheckLoop()
         serviceJob.cancel()
         isRunning.set(false)
+        // Cancel the heartbeat only when the watchdog is intentionally stopped
+        // (disabled or user-requested).  If the OS killed us and START_STICKY
+        // did not fire in time, the heartbeat is what brings us back.
+        if (!WatchdogManager.shouldRunService()) {
+            WatchdogHeartbeatWorker.cancel(applicationContext)
+        }
         super.onDestroy()
     }
 
@@ -238,7 +291,18 @@ class WatchdogService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 e is android.app.ForegroundServiceStartNotAllowedException
             ) {
-                stopSelf()
+                // The device is in a doze/idle window where foreground services
+                // are not allowed.  Do NOT stop: the binder-dead listener and
+                // the health check loop are still valuable without the
+                // foreground notification.  The periodic heartbeat worker will
+                // promote us back to foreground once the window opens.
+                logw("WatchdogService: running without foreground notification until doze ends")
+                // Ensure the heartbeat is scheduled so we recover promptly.
+                WatchdogHeartbeatWorker.enqueue(applicationContext)
+            } else {
+                // Unknown error — degrade gracefully but keep the service alive
+                // so binder events are still received.
+                logw("WatchdogService: could not post foreground notification, continuing without it")
             }
         }
     }

@@ -110,3 +110,10 @@ adb logcat -s WatchdogManager DeviceAwakeReceiver AdbNetworkObserver AdbStartWor
 **Goal:** the exhausted ladder is reset when the network that the start needed comes back.
 - Exhaust the recovery attempts with Wi-Fi off, then turn Wi-Fi back on without touching the phone.
 - **Expected:** `Watchdog: unmetered network available, re-checking the server` and a fresh recovery attempt.
+
+## 16. Periodic heartbeat and doze exit
+**Goal:** even without unlocking the phone, the periodic WorkManager heartbeat and doze exit broadcast bring the service and server back.
+- Confirm watchdog is on, let phone enter deep doze overnight.
+- **Expected:** `WatchdogHeartbeat` runs periodically (min 15m), restarts `WatchdogService` if killed, and wakes watchdog to recover dead server.
+- **Expected:** on exiting doze (`DEVICE_IDLE_MODE_CHANGED`), `DeviceAwakeReceiver: exited doze` triggers recovery without requiring unlock.
+
