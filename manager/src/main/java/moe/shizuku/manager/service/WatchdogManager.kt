@@ -3,18 +3,17 @@ package moe.shizuku.manager.service
 import android.content.Context
 import android.os.SystemClock
 import androidx.work.WorkManager
-import com.topjohnwu.superuser.Shell
 import java.util.concurrent.Callable
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -23,6 +22,7 @@ import moe.shizuku.manager.ktx.logd
 import moe.shizuku.manager.ktx.logi
 import moe.shizuku.manager.ktx.logw
 import moe.shizuku.manager.receiver.ShizukuReceiverStarter
+import moe.shizuku.manager.starter.RootStarter
 import moe.shizuku.manager.starter.Starter
 import moe.shizuku.manager.utils.ShizukuStateMachine
 import moe.shizuku.manager.worker.AdbStartWorker
@@ -65,8 +65,8 @@ object WatchdogManager {
 
     private val initialized = AtomicBoolean(false)
     private val restartInProgress = AtomicBoolean(false)
-    private val restartStartTimeMs = AtomicLong(0L)
     private val recoveryScheduled = AtomicBoolean(false)
+    private val wakeCheckInProgress = AtomicBoolean(false)
     private val userStopRequested = AtomicBoolean(false)
     private val recoveryAttempts = AtomicInteger(0)
     private val expectedDeathDeadlineMillis = AtomicLong(0L)
@@ -75,10 +75,13 @@ object WatchdogManager {
     private val admissionLock = Any()
     private val watchdogJob = SupervisorJob()
     private val watchdogScope = CoroutineScope(watchdogJob + Dispatchers.IO)
+    private var recoveryJob: Job? = null
+    private var retryJob: Job? = null
 
-    private val healthCheckInProgress = AtomicBoolean(false)
-    private val healthCheckExecutor = Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "watchdog-health-check").apply { isDaemon = true }
+    private val healthCheck = WatchdogHealthCheck(HEALTH_CHECK_TIMEOUT_MS)
+    private val stopInProgress = AtomicBoolean(false)
+    private val stopExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "watchdog-stop").apply { isDaemon = true }
     }
 
     @Volatile
@@ -90,9 +93,7 @@ object WatchdogManager {
             // A worker can cross its final start boundary as a stop arrives.
             // Preserve the stop request and tear down that late server instead
             // of treating its binder as a new user-approved start.
-            expectedDeathDeadlineMillis.set(0L)
-            ShizukuStateMachine.onStopRequested()
-            runCatching { Shizuku.exit() }
+            requestStopServer(userInitiated = false)
         } else {
             onServerRecovered()
         }
@@ -175,11 +176,23 @@ object WatchdogManager {
      * confirmed running (either via binder received or supervisor respawn).
      */
     fun onServerRecovered() {
-        expectedDeathDeadlineMillis.set(0L)
-        recoveryAttempts.set(0)
-        lastRestartAttemptMs.set(0L)
-        restartStartTimeMs.set(0L)
-        restartInProgress.set(false)
+        synchronized(admissionLock) {
+            expectedDeathDeadlineMillis.set(0L)
+            recoveryAttempts.set(0)
+            lastRestartAttemptMs.set(0L)
+            retryJob?.cancel()
+            retryJob = null
+            // Only the recovery coroutine may release its reservation. A Binder
+            // callback must not admit a second start while it is still verifying.
+        }
+    }
+
+    fun cancelRecovery() {
+        synchronized(admissionLock) {
+            retryJob?.cancel()
+            retryJob = null
+            recoveryJob?.cancel()
+        }
     }
 
     fun reconcileService(context: Context) {
@@ -213,41 +226,32 @@ object WatchdogManager {
      */
     fun onDeviceAwake(context: Context, reason: String) {
         val app = context.applicationContext
-        synchronized(admissionLock) {
-            if (appContext == null) {
-                appContext = app
+        init(app)
+        if (!shouldRunService() || isStarterActive || isRestartInProgress()) return
+        if (!wakeCheckInProgress.compareAndSet(false, true)) return
+        watchdogScope.launch {
+            try {
+                if (!shouldRunService() || isStarterActive || isRestartInProgress()) return@launch
+                val health = checkHealth()
+                if (health.healthy) {
+                    onServerRecovered()
+                    ShizukuStateMachine.set(ShizukuStateMachine.State.RUNNING)
+                    return@launch
+                }
+                synchronized(admissionLock) {
+                    // A useful wake can re-arm an exhausted ladder, but repeated
+                    // network callbacks must not erase ordinary retry backoff.
+                    if (recoveryAttempts.get() >= MAX_RECOVERY_ATTEMPTS) {
+                        recoveryAttempts.set(0)
+                        lastRestartAttemptMs.set(0L)
+                    }
+                }
+                logi("Watchdog: $reason, re-checking the server (${health.reason})")
+                attemptRestart(app)
+            } finally {
+                wakeCheckInProgress.set(false)
             }
         }
-        if (!isEnabled()) return
-        if (isUserStopRequested()) {
-            logd("Watchdog: %s, but the user stopped the server", reason)
-            return
-        }
-        if (Shizuku.pingBinder()) {
-            // Nothing to recover; the binder arriving has already reset the cap.
-            onServerRecovered()
-            return
-        }
-
-        logi("Watchdog: $reason, re-checking the server (attempts=${recoveryAttempts.get()})")
-        // A wake is a better moment than the exhausted one that preceded it, so
-        // the ladder starts over rather than resuming where it stopped.
-        recoveryAttempts.set(0)
-        lastRestartAttemptMs.set(0L)
-
-        // If a restart was somehow marked in progress from long ago (>45s), un-wedge it
-        // so the new wake opportunity is not missed.
-        if (restartInProgress.get()) {
-            val startMs = restartStartTimeMs.get()
-            val duration = if (startMs > 0L) SystemClock.elapsedRealtime() - startMs else Long.MAX_VALUE
-            if (duration > 45_000L) {
-                logw("Watchdog: un-wedging restartInProgress after ${duration}ms on $reason")
-                restartInProgress.set(false)
-                restartStartTimeMs.set(0L)
-            }
-        }
-
-        attemptRestart(app)
     }
 
     fun isRestartInProgress(): Boolean = restartInProgress.get()
@@ -263,17 +267,6 @@ object WatchdogManager {
      */
     fun tryAdmitRestart(): WatchdogPolicy.AdmissionResult {
         synchronized(admissionLock) {
-            // Un-wedge restartInProgress if running longer than 45s
-            if (restartInProgress.get()) {
-                val startMs = restartStartTimeMs.get()
-                val duration = if (startMs > 0L) SystemClock.elapsedRealtime() - startMs else Long.MAX_VALUE
-                if (duration > 45_000L) {
-                    logw("Watchdog: clearing wedged restartInProgress flag (${duration}ms)")
-                    restartInProgress.set(false)
-                    restartStartTimeMs.set(0L)
-                }
-            }
-
             val result = WatchdogPolicy.evaluateAdmission(
                 isEnabled = isEnabled(),
                 isUserStopRequested = isUserStopRequested(),
@@ -291,7 +284,6 @@ object WatchdogManager {
                     return WatchdogPolicy.AdmissionResult.Skipped("already in progress")
                 }
                 val now = SystemClock.elapsedRealtime()
-                restartStartTimeMs.set(now)
                 lastRestartAttemptMs.set(now)
             }
             return result
@@ -340,15 +332,19 @@ object WatchdogManager {
         watchdogScope.launch {
             // Give the native supervisor time to respawn the server before the
             // client starts one of its own.
-            kotlinx.coroutines.delay(SUPERVISOR_RECOVERY_GRACE_MS)
-            // The crash listener and the binder-dead listener both report the
-            // same death, so only one recovery is scheduled.
-            recoveryScheduled.set(false)
-            if (Shizuku.pingBinder() || isStarterActive || isUserStopRequested()) {
-                logi("Watchdog: server already recovered by the supervisor")
-                return@launch
+            try {
+                delay(SUPERVISOR_RECOVERY_GRACE_MS)
+                if (!shouldRunService() || isStarterActive || isRestartInProgress()) return@launch
+                if (checkHealth().healthy) {
+                    onServerRecovered()
+                    ShizukuStateMachine.set(ShizukuStateMachine.State.RUNNING)
+                    logi("Watchdog: server already recovered by the supervisor")
+                    return@launch
+                }
+                attemptRestart(app)
+            } finally {
+                recoveryScheduled.set(false)
             }
-            attemptRestart(app)
         }
     }
 
@@ -358,11 +354,7 @@ object WatchdogManager {
      */
     fun attemptRestart(context: Context) {
         val app = context.applicationContext
-        synchronized(admissionLock) {
-            if (appContext == null) {
-                appContext = app
-            }
-        }
+        init(app)
 
         when (val admission = tryAdmitRestart()) {
             is WatchdogPolicy.AdmissionResult.Skipped -> {
@@ -379,26 +371,32 @@ object WatchdogManager {
                 return
             }
             is WatchdogPolicy.AdmissionResult.Exhausted -> {
-                logw("Watchdog: maximum recovery attempts reached")
+                logw("Watchdog: pausing the exhausted recovery ladder")
+                val elapsed = SystemClock.elapsedRealtime() - lastRestartAttemptMs.get()
+                scheduleRetry(app, (WatchdogPolicy.EXHAUSTED_RESET_INTERVAL_MS - elapsed).coerceAtLeast(1L))
                 return
             }
             is WatchdogPolicy.AdmissionResult.Cooldown -> {
                 logd("Watchdog: cooldown active (${admission.remainingMs}ms remaining)")
+                scheduleRetry(app, admission.remainingMs)
                 return
             }
             is WatchdogPolicy.AdmissionResult.Admitted -> {
                 val attemptNum = admission.attempts + 1
-                watchdogScope.launch {
+                val job = watchdogScope.launch(start = CoroutineStart.LAZY) {
                     try {
+                        if (!shouldRunService()) return@launch
                         logi("Watchdog: recovery started (mode=${admission.mode}, attempt=$attemptNum/$MAX_RECOVERY_ATTEMPTS, delay=${admission.delayMs}ms)")
 
                         when (admission.mode) {
-                            ShizukuSettings.LaunchMethod.ROOT -> restartRoot()
+                            ShizukuSettings.LaunchMethod.ROOT -> restartRoot(app)
                             ShizukuSettings.LaunchMethod.ADB -> restartAdb(app)
                             else -> logd("Watchdog: unknown launch mode ${admission.mode}")
                         }
 
-                        if (ShizukuStateMachine.awaitRunning(15_000L)) {
+                        // Discovery, unlock and socket retries can legitimately
+                        // outlive 15 seconds. WorkManager also serializes ADB work.
+                        if (ShizukuStateMachine.awaitRunning(180_000L)) {
                             val health = verifyHealth()
                             if (health.healthy) {
                                 logi("Watchdog: recovery succeeded")
@@ -413,7 +411,7 @@ object WatchdogManager {
                         val newAttempts = recoveryAttempts.incrementAndGet()
                         logw("Watchdog: recovery failed (attempt $newAttempts/$MAX_RECOVERY_ATTEMPTS)")
                         if (newAttempts >= MAX_RECOVERY_ATTEMPTS) {
-                            logw("Watchdog: giving up, maximum recovery attempts reached")
+                            logw("Watchdog: recovery will resume after the pause or a useful wake")
                         }
                     } catch (e: CancellationException) {
                         logd("Watchdog: recovery cancelled")
@@ -422,10 +420,33 @@ object WatchdogManager {
                         val newAttempts = recoveryAttempts.incrementAndGet()
                         logw("Watchdog: recovery failed with exception (attempt $newAttempts/$MAX_RECOVERY_ATTEMPTS): ${t.message}")
                     } finally {
-                        restartInProgress.set(false)
-                        restartStartTimeMs.set(0L)
+                        synchronized(admissionLock) {
+                            restartInProgress.set(false)
+                            recoveryJob = null
+                        }
+                        if (shouldRunService() && recoveryAttempts.get() > 0) {
+                            val wait = if (recoveryAttempts.get() >= MAX_RECOVERY_ATTEMPTS) {
+                                WatchdogPolicy.EXHAUSTED_RESET_INTERVAL_MS
+                            } else getRequiredCooldown(recoveryAttempts.get())
+                            scheduleRetry(app, wait)
+                        }
                     }
                 }
+                synchronized(admissionLock) {
+                    recoveryJob = job
+                    if (!shouldRunService()) job.cancel()
+                }
+                // Start even a just-cancelled lazy job so its completion releases
+                // the reservation through the completion handler below.
+                job.invokeOnCompletion {
+                    synchronized(admissionLock) {
+                        if (recoveryJob === job) {
+                            recoveryJob = null
+                            restartInProgress.set(false)
+                        }
+                    }
+                }
+                job.start()
             }
         }
     }
@@ -437,7 +458,7 @@ object WatchdogManager {
      * That is not a verdict on the restarted server, so the check is repeated
      * once instead of counting a failed attempt.
      */
-    private suspend fun verifyHealth(): WatchdogPolicy.HealthResult {
+    internal suspend fun verifyHealth(): WatchdogPolicy.HealthResult {
         val first = checkHealth()
         if (first.healthy || !first.reason.startsWith("health check already in progress")) {
             return first
@@ -446,25 +467,32 @@ object WatchdogManager {
         return checkHealth()
     }
 
-    private fun restartRoot() {
-        try {
-            if (!Shell.getShell().isRoot) {
-                Shell.getCachedShell()?.close()
+    private fun scheduleRetry(context: Context, delayMs: Long) {
+        synchronized(admissionLock) {
+            if (!shouldRunService() || retryJob?.isActive == true) return
+            retryJob = watchdogScope.launch {
+                delay(delayMs)
+                synchronized(admissionLock) { retryJob = null }
+                onDeviceAwake(context, "scheduled recovery retry")
             }
-            if (Shell.getShell().isRoot) {
-                ShizukuStateMachine.onStartRequested()
-                Shell.cmd(Starter.internalCommand).exec()
-            } else {
-                logw("Watchdog: cannot restart via root, device is not rooted")
-            }
-        } catch (e: Exception) {
-            logw("Watchdog: root restart failed: ${e.message}")
-            ShizukuStateMachine.onStartFailed()
+        }
+    }
+
+    private suspend fun restartRoot(context: Context) {
+        ServerStartCoordinator.run(context, forceRestart = true) {
+            RootStarter.start(context)
+            Starter.waitForBinder()
         }
     }
 
     private fun restartAdb(context: Context) {
-        AdbStartWorker.enqueueIfIdle(context.applicationContext)
+        // A zombie still has a live Binder. Native startup replaces it without
+        // depending on a synchronous exit transaction to the hung process.
+        AdbStartWorker.enqueue(
+            context.applicationContext,
+            policy = androidx.work.ExistingWorkPolicy.REPLACE,
+            forceRestart = true,
+        )
     }
 
     /**
@@ -474,29 +502,7 @@ object WatchdogManager {
      * Binder call must neither block the caller nor pile up threads.
      */
     fun checkHealth(): WatchdogPolicy.HealthResult {
-        if (!healthCheckInProgress.compareAndSet(false, true)) {
-            return WatchdogPolicy.HealthResult(WatchdogPolicy.HealthStatus.ZOMBIE, "health check already in progress")
-        }
-
-        val future = healthCheckExecutor.submit(Callable {
-            try {
-                performHealthCheck()
-            } finally {
-                healthCheckInProgress.set(false)
-            }
-        })
-
-        return try {
-            future.get(HEALTH_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (e: TimeoutException) {
-            future.cancel(true)
-            WatchdogPolicy.HealthResult(WatchdogPolicy.HealthStatus.ZOMBIE, "binder transaction timed out after ${HEALTH_CHECK_TIMEOUT_MS}ms")
-        } catch (e: ExecutionException) {
-            val cause = e.cause ?: e
-            WatchdogPolicy.HealthResult(WatchdogPolicy.HealthStatus.DEAD, "binder check failed: ${cause.javaClass.simpleName} - ${cause.message}")
-        } catch (e: InterruptedException) {
-            WatchdogPolicy.HealthResult(WatchdogPolicy.HealthStatus.DEAD, "binder check interrupted")
-        }
+        return healthCheck.check(::performHealthCheck)
     }
 
     private fun performHealthCheck(): WatchdogPolicy.HealthResult {
@@ -545,7 +551,7 @@ object WatchdogManager {
 
             WatchdogPolicy.HealthResult(WatchdogPolicy.HealthStatus.HEALTHY, "ok version=$version uid=$uid")
         } catch (e: Throwable) {
-            val alive = try { Shizuku.pingBinder() } catch (t: Throwable) { false }
+            val alive = ShizukuStateMachine.isBinderAlive()
             WatchdogPolicy.HealthResult(
                 if (alive) WatchdogPolicy.HealthStatus.ZOMBIE else WatchdogPolicy.HealthStatus.DEAD,
                 "check threw ${e.javaClass.simpleName}: ${e.message}"
@@ -561,6 +567,7 @@ object WatchdogManager {
         if (userInitiated) {
             context?.let { init(it) }
             setUserStopRequested(true)
+            cancelRecovery()
             context?.applicationContext?.let { app ->
                 // Prevent a queued/retrying ADB start from undoing an explicit
                 // stop before the server binder has arrived.
@@ -572,20 +579,40 @@ object WatchdogManager {
                 reconcileService(app)
             }
         }
-        if (!ShizukuStateMachine.isRunning() && !Shizuku.pingBinder()) {
+        if (!ShizukuStateMachine.isBinderAlive()) {
             ShizukuStateMachine.update()
             return null
         }
         expectDeath()
         ShizukuStateMachine.onStopRequested()
-        return try {
-            Shizuku.exit()
-            null
-        } catch (e: Throwable) {
-            logd("Watchdog: stop failed: ${e.message}")
-            clearExpectedDeath()
-            ShizukuStateMachine.update()
-            e
+        // Stop can originate from a UI/receiver or a late Binder callback. Do
+        // not block that thread, and never accumulate threads for a frozen peer.
+        if (!stopInProgress.compareAndSet(false, true)) return null
+        val future = stopExecutor.submit(Callable {
+            try {
+                if (!userInitiated || isUserStopRequested()) {
+                    Shizuku.exit()
+                }
+            } finally {
+                stopInProgress.set(false)
+            }
+        })
+        watchdogScope.launch {
+            try {
+                future.get(HEALTH_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (e: Exception) {
+                logw("Watchdog: server stop did not complete: ${e.message}")
+                clearExpectedDeath()
+                val health = verifyHealth()
+                ShizukuStateMachine.set(
+                    when {
+                        health.healthy -> ShizukuStateMachine.State.RUNNING
+                        ShizukuStateMachine.isBinderAlive() -> ShizukuStateMachine.State.CRASHED
+                        else -> ShizukuStateMachine.State.STOPPED
+                    }
+                )
+            }
         }
+        return null
     }
 }

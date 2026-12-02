@@ -115,6 +115,10 @@ object WatchdogPolicy {
         if (launchMode == unknownLaunchMode) {
             return AdmissionResult.Skipped("UNKNOWN launch mode")
         }
+        // A long-running start still owns recovery, even if its backoff aged out.
+        if (isRestartInProgress) {
+            return AdmissionResult.Skipped("already in progress")
+        }
         if (isExhaustionStale(attempts, now, lastRestartAttemptMs)) {
             // The cap was reached, but long enough ago that the condition that
             // caused it has almost certainly changed. Reported rather than
@@ -128,9 +132,6 @@ object WatchdogPolicy {
         val elapsed = now - lastRestartAttemptMs
         if (lastRestartAttemptMs > 0L && elapsed < requiredCooldown) {
             return AdmissionResult.Cooldown(requiredCooldown - elapsed)
-        }
-        if (isRestartInProgress) {
-            return AdmissionResult.Skipped("already in progress")
         }
         return AdmissionResult.Admitted(launchMode, attempts, requiredCooldown)
     }

@@ -44,7 +44,7 @@ import moe.shizuku.manager.worker.WatchdogHeartbeatWorker
 class WatchdogService : Service() {
 
     private val serviceJob = SupervisorJob()
-    // IO dispatcher: not frozen by the VM during doze the way Default can be.
+    // Keep bounded health checks away from Android's main thread.
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
     private var healthCheckJob: Job? = null
 
@@ -71,10 +71,19 @@ class WatchdogService : Service() {
                 Intent.ACTION_SCREEN_ON -> {
                     WatchdogManager.onDeviceAwake(context.applicationContext, "screen on (dynamic)")
                 }
+                Intent.ACTION_USER_PRESENT -> {
+                    WatchdogManager.onDeviceAwake(context.applicationContext, "device unlocked")
+                }
                 "android.os.action.DEVICE_IDLE_MODE_CHANGED" -> {
                     val pm = context.getSystemService(PowerManager::class.java)
                     if (pm?.isDeviceIdleMode == false) {
                         WatchdogManager.onDeviceAwake(context.applicationContext, "exited doze (dynamic)")
+                    }
+                }
+                "android.os.action.POWER_SAVE_MODE_CHANGED" -> {
+                    val pm = context.getSystemService(PowerManager::class.java)
+                    if (pm?.isPowerSaveMode == false) {
+                        WatchdogManager.onDeviceAwake(context.applicationContext, "power save disabled")
                     }
                 }
             }
@@ -89,7 +98,9 @@ class WatchdogService : Service() {
 
         val awakeFilter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
             addAction("android.os.action.DEVICE_IDLE_MODE_CHANGED")
+            addAction("android.os.action.POWER_SAVE_MODE_CHANGED")
         }
         val receiverFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.RECEIVER_EXPORTED
@@ -123,8 +134,12 @@ class WatchdogService : Service() {
         }
 
         isRunning.set(true)
-        startAsForeground()
+        if (!startAsForeground()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         startHealthCheckLoop()
+        WatchdogManager.onDeviceAwake(applicationContext, "watchdog service started")
 
         return START_STICKY
     }
@@ -220,16 +235,9 @@ class WatchdogService : Service() {
         if (ShizukuSettings.getLastLaunchMode() == ShizukuSettings.LaunchMethod.UNKNOWN) return
 
         withContext(Dispatchers.IO) {
-            if (result.binderAlive) {
-                // Unhealthy but the binder proxy still answers: a zombie server.
-                // Stop it cleanly first, so the restart does not race a hung
-                // process that is still holding the port.
-                logw("Watchdog: zombie binder detected (${result.reason}), stopping the server first")
-                WatchdogManager.requestStopServer(applicationContext, userInitiated = false)
-                ShizukuStateMachine.awaitStopped(3_000L)
-            } else {
-                logw("Watchdog: binder dead (${result.reason}), attempting restart")
-            }
+            // The native starter kills the old supervisor/server before launch.
+            // Calling exit() on a frozen Binder would wedge recovery itself.
+            logw("Watchdog: unhealthy server (${result.reason}), replacing via starter")
             WatchdogManager.attemptRestart(applicationContext)
         }
     }
@@ -272,7 +280,7 @@ class WatchdogService : Service() {
         nm.notify(NOTIFICATION_ID_CRASH, notification)
     }
 
-    private fun startAsForeground() {
+    private fun startAsForeground(): Boolean {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
@@ -286,24 +294,13 @@ class WatchdogService : Service() {
                     buildNotification()
                 )
             }
+            return true
         } catch (e: Throwable) {
             logw("WatchdogService: startForeground failed: ${e.message}")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                e is android.app.ForegroundServiceStartNotAllowedException
-            ) {
-                // The device is in a doze/idle window where foreground services
-                // are not allowed.  Do NOT stop: the binder-dead listener and
-                // the health check loop are still valuable without the
-                // foreground notification.  The periodic heartbeat worker will
-                // promote us back to foreground once the window opens.
-                logw("WatchdogService: running without foreground notification until doze ends")
-                // Ensure the heartbeat is scheduled so we recover promptly.
-                WatchdogHeartbeatWorker.enqueue(applicationContext)
-            } else {
-                // Unknown error — degrade gracefully but keep the service alive
-                // so binder events are still received.
-                logw("WatchdogService: could not post foreground notification, continuing without it")
-            }
+            // A startForegroundService call must promote or stop promptly.
+            // Keep durable work enrolled before stopping the rejected service.
+            WatchdogHeartbeatWorker.enqueue(applicationContext)
+            return false
         }
     }
 
@@ -363,6 +360,8 @@ class WatchdogService : Service() {
 
         @JvmStatic
         fun start(context: Context) {
+            if (!WatchdogManager.shouldRunService()) return
+            WatchdogHeartbeatWorker.enqueue(context.applicationContext)
             try {
                 val intent = Intent(context, WatchdogService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -377,6 +376,10 @@ class WatchdogService : Service() {
 
         @JvmStatic
         fun stop(context: Context) {
+            if (!WatchdogManager.shouldRunService()) {
+                WatchdogManager.cancelRecovery()
+                WatchdogHeartbeatWorker.cancel(context.applicationContext)
+            }
             try {
                 context.stopService(Intent(context, WatchdogService::class.java))
             } catch (e: Exception) {

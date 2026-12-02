@@ -13,11 +13,13 @@ import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatDelegate;
 import java.lang.annotation.Retention;
 import java.util.Locale;
+import moe.shizuku.manager.service.WatchdogManager;
 import moe.shizuku.manager.service.WatchdogService;
 import moe.shizuku.manager.receiver.BootCompleteReceiver;
 import moe.shizuku.manager.utils.Token;
 import moe.shizuku.manager.utils.EmptySharedPreferencesImpl;
 import moe.shizuku.manager.utils.EnvironmentUtils;
+import moe.shizuku.manager.worker.WatchdogHeartbeatWorker;
 import static java.lang.annotation.RetentionPolicy.SOURCE;
 
 public class ShizukuSettings {
@@ -159,13 +161,17 @@ public class ShizukuSettings {
     }
 
     public static void setWatchdog(Context context, boolean enable) {
-        if (enable) {
+        // Service callbacks and recovery admission must see the new preference.
+        getPreferences().edit().putBoolean(Keys.KEY_WATCHDOG, enable).apply();
+        WatchdogManager.INSTANCE.init(context);
+        if (enable && WatchdogManager.INSTANCE.shouldRunService()) {
+            WatchdogHeartbeatWorker.enqueue(context);
             WatchdogService.start(context);
         } else {
+            // Cancel even if the service was never created or is already dead.
+            WatchdogHeartbeatWorker.cancel(context);
             WatchdogService.stop(context);
         }
-        getPreferences().edit().putBoolean(Keys.KEY_WATCHDOG, enable).apply();
-        return;
     }
 
     public static boolean getTcpMode() {

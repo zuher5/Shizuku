@@ -13,11 +13,12 @@ import androidx.work.WorkManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import moe.shizuku.manager.ShizukuSettings
 import moe.shizuku.manager.receiver.ShizukuReceiverStarter
 import moe.shizuku.manager.service.WatchdogManager
+import moe.shizuku.manager.service.WatchdogService
+import moe.shizuku.manager.utils.ShizukuStateMachine
 import rikka.shizuku.Shizuku
 
 /**
@@ -90,10 +91,16 @@ object AdbNetworkObserver {
         // Wi-Fi returning is the other half of the long-doze case: the start
         // worker was waiting for a network that had gone away, and recovery may
         // have used up its attempts meanwhile.
+        if (WatchdogManager.shouldRunService() && !WatchdogService.isRunning()) {
+            WatchdogService.start(app.applicationContext)
+        }
         WatchdogManager.onDeviceAwake(app.applicationContext, "unmetered network available")
 
-        if (Shizuku.pingBinder()) {
-            // The "awaiting Wi-Fi" banner is definitively stale, so clear it.
+        if (WatchdogManager.isUserStopRequested()) return
+
+        if (Shizuku.getBinder()?.isBinderAlive == true && ShizukuStateMachine.isRunning()) {
+            // The local binder/state say the server is up. Remote health checks
+            // belong to the watchdog so this network callback never blocks.
             // This runs before the debounce so a no-op binder-up flap does not
             // burn the window a real unstarted case would have to wait out.
             ShizukuReceiverStarter.updateNotification(
@@ -117,6 +124,12 @@ object AdbNetworkObserver {
                 // Unmetered Wi-Fi is back. Actively RUNNING work is left alone:
                 // REPLACE would cancel a live discovery mid-flight.
                 val isRunning = isWorkerRunning(app)
+                // A manual stop or preference change can arrive during the DB
+                // read. Do not turn an automatic network retry into a new start.
+                if (WatchdogManager.isUserStopRequested() ||
+                    !ShizukuSettings.getStartOnBoot(app.applicationContext) ||
+                    ShizukuSettings.getLastLaunchMode() != ShizukuSettings.LaunchMethod.ADB
+                ) return@launch
                 if (!isRunning) {
                     AdbStartWorker.enqueue(app.applicationContext)
                 }

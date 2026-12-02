@@ -13,12 +13,18 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import com.topjohnwu.superuser.Shell
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import moe.shizuku.manager.R
 import moe.shizuku.manager.AppConstants
 import moe.shizuku.manager.ShizukuSettings
 import moe.shizuku.manager.ShizukuSettings.LaunchMethod
 import moe.shizuku.manager.starter.Starter
+import moe.shizuku.manager.starter.RootStarter
+import moe.shizuku.manager.service.ServerStartCoordinator
+import moe.shizuku.manager.service.WatchdogManager
 import moe.shizuku.manager.utils.EnvironmentUtils
 import moe.shizuku.manager.utils.SettingsPage
 import moe.shizuku.manager.utils.ShizukuStateMachine
@@ -26,6 +32,8 @@ import moe.shizuku.manager.utils.UserHandleCompat
 import moe.shizuku.manager.worker.AdbStartWorker
 
 object ShizukuReceiverStarter {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     const val NOTIFICATION_ID = 1447
     const val CHANNEL_ID = "AdbStartWorker"
@@ -123,18 +131,17 @@ object ShizukuReceiverStarter {
     }
 
     private fun rootStart(context: Context) {
-        if (!Shell.getShell().isRoot) {
-            //NotificationHelper.notify(context, AppConstants.NOTIFICATION_ID_STATUS, AppConstants.NOTIFICATION_CHANNEL_STATUS, R.string.notification_service_start_no_root)
-            Shell.getCachedShell()?.close()
-            return
-        }
-
-        try {
-            ShizukuStateMachine.onStartRequested()
-            Shell.cmd(Starter.internalCommand).exec()
-        } catch (e: Exception) {
-            Log.e(AppConstants.TAG, "Failed to start Shizuku with root", e)
-            ShizukuStateMachine.update()
+        val app = context.applicationContext
+        scope.launch {
+            try {
+                ServerStartCoordinator.run(app) {
+                    RootStarter.start(app)
+                    Starter.waitForBinder()
+                }
+            } catch (e: Exception) {
+                Log.e(AppConstants.TAG, "Failed to start Shizuku with root", e)
+                WatchdogManager.onDeviceAwake(app, "root background start failed")
+            }
         }
     }
 

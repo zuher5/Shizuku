@@ -23,13 +23,16 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import java.io.EOFException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -44,11 +47,11 @@ import moe.shizuku.manager.receiver.ShizukuReceiverStarter
 import moe.shizuku.manager.receiver.ShizukuReceiverStarter.WorkerState
 import moe.shizuku.manager.receiver.ShizukuReceiverStarter.updateNotification
 import moe.shizuku.manager.settings.BugReportDialogActivity
+import moe.shizuku.manager.service.ServerStartCoordinator
 import moe.shizuku.manager.service.WatchdogManager
 import moe.shizuku.manager.starter.Starter
 import moe.shizuku.manager.utils.EnvironmentUtils
 import moe.shizuku.manager.utils.ShizukuStateMachine
-import rikka.shizuku.Shizuku
 
 class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
@@ -58,8 +61,10 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
         const val NOTIFICATION_ID = 1448
 
         private const val DISCOVERY_TIMEOUT_MS = 15_000L
+        private const val DISCOVERY_TOTAL_TIMEOUT_MS = 60_000L
         private const val UNLOCK_WAIT_TIMEOUT_MS = 30_000L
         private const val BACKOFF_DELAY_MS = 30_000L
+        private const val KEY_FORCE_RESTART = "force_restart"
 
         /**
          * Enqueues the start worker.
@@ -67,8 +72,13 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
          * @param policy KEEP by default so a running worker is never cancelled
          *   (cancelling it would abort an mDNS discovery or an unlock wait);
          *   REPLACE is used when the user explicitly asks for another attempt.
+         * @param forceRestart replace even a locally live binder after a hang.
          */
-        fun enqueue(context: Context, policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP) {
+        fun enqueue(
+            context: Context,
+            policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP,
+            forceRestart: Boolean = false,
+        ) {
             val cb = Constraints.Builder()
             // Only constrain on an unmetered network when wireless discovery
             // actually needs Wi-Fi. In TCP mode the worker runs immediately.
@@ -78,6 +88,7 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
             val constraints = cb.build()
 
             val request = OneTimeWorkRequestBuilder<AdbStartWorker>()
+                .setInputData(workDataOf(KEY_FORCE_RESTART to forceRestart))
                 .setConstraints(constraints)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_DELAY_MS, TimeUnit.MILLISECONDS)
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
@@ -95,9 +106,9 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
          * Never blocks: no Future.get(), so it is safe to call from a receiver
          * or a network callback.
          */
-        fun enqueueIfIdle(context: Context) {
-            if (ShizukuStateMachine.isRunning()) return
-            enqueue(context, ExistingWorkPolicy.KEEP)
+        fun enqueueIfIdle(context: Context, forceRestart: Boolean = false) {
+            if (!forceRestart && ShizukuStateMachine.isRunning()) return
+            enqueue(context, ExistingWorkPolicy.KEEP, forceRestart)
         }
 
         /** True when an unmetered, internet-capable network is available. */
@@ -141,6 +152,7 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
     }
 
     override suspend fun doWork(): Result {
+        val forceRestart = inputData.getBoolean(KEY_FORCE_RESTART, false)
         try {
             if (WatchdogManager.isUserStopRequested()) {
                 updateNotification(applicationContext, WorkerState.STOPPED)
@@ -165,51 +177,49 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 }
             }
 
-            val cr = applicationContext.contentResolver
+            ServerStartCoordinator.run(applicationContext, forceRestart = forceRestart) {
+                val cr = applicationContext.contentResolver
 
-            // Arm adbd: USB debugging, wireless debugging and a non-expiring
-            // pairing key window. Centralised in AdbArm so the permission
-            // check cannot be forgotten at a call site.
-            AdbArm.arm(applicationContext)
+                // Arm adbd: USB debugging, wireless debugging and a non-expiring
+                // pairing key window. Centralised in AdbArm so the permission
+                // check cannot be forgotten at a call site.
+                AdbArm.arm(applicationContext)
 
-            val tcpPort = EnvironmentUtils.getAdbTcpPort()
-            if (tcpPort > 0 && !ShizukuSettings.getTcpMode()) {
-                // The device is still bound to TCP but TCP mode is off: return
-                // adbd to USB mode so wireless debugging can be used again.
-                AdbStarter.stopTcp(applicationContext, tcpPort)
-            }
+                val tcpPort = EnvironmentUtils.getAdbTcpPort()
+                if (tcpPort > 0 && !ShizukuSettings.getTcpMode()) {
+                    // The device is still bound to TCP but TCP mode is off: return
+                    // adbd to USB mode so wireless debugging can be used again.
+                    AdbStarter.stopTcp(applicationContext, tcpPort)
+                }
 
-            val liveTcpPort = EnvironmentUtils.getLiveAdbTcpPort()
+                val liveTcpPort = EnvironmentUtils.getLiveAdbTcpPort()
 
-            val port = if (EnvironmentUtils.isTelevision()) {
-                // TV devices with a configured TCP port use TCP directly;
-                // mDNS discovery is unreliable on LEANBACK.
-                if (tcpPort > 0) tcpPort else throw SecurityException("TV device requires TCP ADB port to be configured")
-            } else if (!EnvironmentUtils.isWifiRequired() && liveTcpPort > 0) {
-                // A configured port that is actually live can be used directly.
-                liveTcpPort
-            } else {
-                // The mDNS advert can go stale when Wi-Fi drops and reconnects
-                // (the framework never re-publishes _adb-tls-connect_). A live
-                // port is used directly, otherwise discovery runs; a wrong
-                // service connect dies fast, so the fallback is safe.
-                if (liveTcpPort > 0) liveTcpPort else discoverPortViaMdns(cr)
-            }
+                val endpoint = if (EnvironmentUtils.isTelevision()) {
+                    // TV devices with a configured TCP port use TCP directly;
+                    // mDNS discovery is unreliable on LEANBACK.
+                    if (tcpPort > 0) "127.0.0.1" to tcpPort else throw SecurityException("TV device requires TCP ADB port to be configured")
+                } else if (!EnvironmentUtils.isWifiRequired() && liveTcpPort > 0) {
+                    // A configured port that is actually live can be used directly.
+                    "127.0.0.1" to liveTcpPort
+                } else {
+                    // The mDNS advert can go stale when Wi-Fi drops and reconnects
+                    // (the framework never re-publishes _adb-tls-connect_). A live
+                    // port is used directly, otherwise discovery runs; a wrong
+                    // service connect dies fast, so the fallback is safe.
+                    if (liveTcpPort > 0) "127.0.0.1" to liveTcpPort else discoverPortViaMdns(cr)
+                }
 
-            // A user may have stopped the server while discovery was in
-            // progress; do not let this worker undo that explicit request.
-            if (WatchdogManager.isUserStopRequested()) {
-                updateNotification(applicationContext, WorkerState.STOPPED)
-                return Result.success()
-            }
+                // A user may have stopped the server while discovery was in
+                // progress; do not let this worker undo that explicit request.
+                currentCoroutineContext().ensureActive()
+                if (WatchdogManager.isUserStopRequested()) {
+                    throw CancellationException("Server start cancelled by user stop")
+                }
 
-            AdbStarter.startAdb(applicationContext, port)
-            try {
+                AdbStarter.startAdb(applicationContext, endpoint.second, host = endpoint.first)
+                // onStartRequested moved state to STARTING; an old live but
+                // frozen binder must not satisfy this wait or its timeout.
                 Starter.waitForBinder()
-            } catch (e: TimeoutException) {
-                // The binder can arrive right after the wait timed out, so
-                // re-ping once before treating this as a failure.
-                if (!Shizuku.pingBinder()) throw e
             }
 
             val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -242,14 +252,6 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 java.net.UnknownHostException::class
             )
             if (ignored.none { it.isInstance(e) }) showErrorNotification(applicationContext, e)
-
-            if (ShizukuStateMachine.update() == ShizukuStateMachine.State.RUNNING) {
-                // The binder arrived while unwinding: succeed and clear the
-                // stale progress notification.
-                val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.cancel(ShizukuReceiverStarter.NOTIFICATION_ID)
-                return Result.success()
-            }
 
             // The auto-start worker never terminally fails. adbd restarts, TLS
             // or key flaps, missed mDNS records and Wi-Fi bring-up races all
@@ -300,9 +302,9 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
      * re-arms the flag. All waits are bounded so a flapping flag cannot wedge
      * the worker.
      */
-    private suspend fun discoverPortViaMdns(cr: android.content.ContentResolver): Int = callbackFlow {
+    private suspend fun discoverPortViaMdns(cr: android.content.ContentResolver): Pair<String, Int> = callbackFlow {
         val adbMdns = AdbMdns(applicationContext, AdbMdns.TLS_CONNECT) { p ->
-            if (p.second > 0) trySend(p.second)
+            if (p.second > 0) trySend(p)
         }
 
         var awaitingAuth = false
@@ -327,7 +329,13 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
             timeoutJob = null
             adbMdns.stop()
             authWaitJob?.cancel()
-            authWaitJob = null
+            awaitingAuth = true
+            // Both a locked device and an already unlocked device can wait
+            // for authorization that never arrives. Bound either case.
+            authWaitJob = launch {
+                delay(UNLOCK_WAIT_TIMEOUT_MS)
+                close(TimeoutException("Timed out waiting to authorize wireless debugging"))
+            }
             if (km.isKeyguardLocked) {
                 if (unlockReceiver == null) {
                     val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
@@ -347,18 +355,12 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     }
                     ContextCompat.registerReceiver(applicationContext, receiver, filter, receiverFlags)
                     unlockReceiver = receiver
+                    if (!km.isKeyguardLocked) {
+                        runCatching { applicationContext.unregisterReceiver(receiver) }
+                        unlockReceiver = null
+                        AdbArm.armWifiEnabled(applicationContext)
+                    }
                 }
-                // Bound the unlock wait: an uncapped wait wedges the worker when
-                // the flag flaps during Wi-Fi bring-up.
-                authWaitJob = launch {
-                    delay(UNLOCK_WAIT_TIMEOUT_MS)
-                    close(TimeoutException("Timed out waiting for unlock to authorize wireless debugging"))
-                }
-            } else {
-                // The system cleared adb_wifi_enabled mid-run (typical during
-                // Wi-Fi bring-up). Wait for it to be restored instead of
-                // re-asserting it now and racing the cleanup.
-                awaitingAuth = true
             }
         }
 
@@ -395,7 +397,12 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 unlockReceiver = null
             }
         }
-    }.first()
+    }.let { ports ->
+        // Repeated flag changes must not keep resetting per-phase timeouts
+        // forever while this worker owns the startup coordinator.
+        withTimeoutOrNull(DISCOVERY_TOTAL_TIMEOUT_MS) { ports.first() }
+            ?: throw TimeoutException("Timed out waiting for wireless debugging discovery and authorization")
+    }
 
     private fun showErrorNotification(context: Context, e: Exception) {
         ShizukuReceiverStarter.ensureChannel(context)

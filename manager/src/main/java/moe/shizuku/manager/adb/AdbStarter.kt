@@ -8,10 +8,13 @@ import android.widget.Toast
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import moe.shizuku.manager.R
 import moe.shizuku.manager.ShizukuSettings
+import moe.shizuku.manager.service.WatchdogManager
 import moe.shizuku.manager.starter.Starter
 import moe.shizuku.manager.utils.EnvironmentUtils
 import moe.shizuku.manager.utils.ShizukuStateMachine
@@ -27,14 +30,19 @@ object AdbStarter {
      *
      * @param port the port adbd is reachable at.
      */
-    suspend fun startAdb(context: Context, port: Int, log: ((String) -> Unit)? = null) {
-        start(port = port, context = context, log = log)
+    suspend fun startAdb(
+        context: Context,
+        port: Int,
+        log: ((String) -> Unit)? = null,
+        host: String = "127.0.0.1",
+    ) {
+        start(host = host, port = port, context = context, log = log)
     }
 
     /**
      * Starts the Shizuku server through ADB.
      *
-     * When TCP mode is enabled the daemon is rebound to the fixed TCP port
+     * When TCP mode is enabled the daemon is rebound to the configured TCP port
      * first; the rebind drops the current socket, so the failure of that
      * command is expected and ignored.
      */
@@ -45,7 +53,7 @@ object AdbStarter {
         listener: ((ByteArray) -> Unit)? = null,
         log: ((String) -> Unit)? = null,
     ) {
-        ShizukuStateMachine.onStartRequested()
+        ensureStartAllowed()
         log?.invoke("Starting with wireless adb...\n")
 
         val key = withContext(Dispatchers.IO) {
@@ -57,11 +65,13 @@ object AdbStarter {
         }
 
         val tcpMode = ShizukuSettings.getTcpMode()
-        val targetPort = if (tcpMode) TCP_MODE_PORT else port
+        val targetPort = if (tcpMode) ShizukuSettings.getTcpPort() else port
         var startedSuccessfully = false
+        var alreadyHealthy = false
 
         try {
             withContext(Dispatchers.IO) {
+                ensureStartAllowed()
                 // Only rebind when the target port is not already serving: a live
                 // port must be reused, not switched.
                 val targetAlreadyLive = EnvironmentUtils.isAdbPortLive(targetPort)
@@ -71,7 +81,21 @@ object AdbStarter {
                 }
 
                 log?.invoke("Connecting to ADB on port $targetPort...")
+                val startContext = currentCoroutineContext()
                 connectWithRetry(host, targetPort, key) { client ->
+                    startContext.ensureActive()
+                    if (WatchdogManager.isUserStopRequested()) {
+                        throw CancellationException("Server start cancelled by user stop")
+                    }
+                    // A supervisor can win the race after discovery but before
+                    // the native starter kills the existing server.
+                    if (WatchdogManager.checkHealth().healthy) {
+                        WatchdogManager.onServerRecovered()
+                        ShizukuStateMachine.set(ShizukuStateMachine.State.RUNNING)
+                        alreadyHealthy = true
+                        return@connectWithRetry
+                    }
+                    ShizukuStateMachine.onStartRequested()
                     ShizukuSettings.setLastLaunchMode(ShizukuSettings.LaunchMethod.ADB)
                     ShizukuSettings.setLastAdbPort(targetPort)
                     client.shellCommand(Starter.internalCommand) { data ->
@@ -79,7 +103,7 @@ object AdbStarter {
                         listener?.invoke(data)
                     }
                 }
-                startedSuccessfully = true
+                startedSuccessfully = !alreadyHealthy
             }
         } finally {
             // Only touch wireless debugging when this starter put the device in
@@ -93,8 +117,14 @@ object AdbStarter {
     }
 
     private suspend fun switchToTcp(host: String, currentPort: Int, targetPort: Int, key: AdbKey) {
-        AdbClient(host, currentPort, key).use { client ->
+        ensureStartAllowed()
+        val startContext = currentCoroutineContext()
+        AdbClient(host, currentPort, key).useCancellable { client ->
             client.connect()
+            startContext.ensureActive()
+            if (WatchdogManager.isUserStopRequested()) {
+                throw CancellationException("Server start cancelled by user stop")
+            }
             try {
                 client.command("tcpip:$targetPort")
             } catch (e: IOException) {
@@ -113,8 +143,9 @@ object AdbStarter {
     ) {
         var lastError: Throwable? = null
         repeat(retries) { attempt ->
+            ensureStartAllowed()
             try {
-                AdbClient(host, port, key).use { client ->
+                AdbClient(host, port, key).useCancellable { client ->
                     client.connect()
                     block(client)
                 }
@@ -128,6 +159,13 @@ object AdbStarter {
             }
         }
         lastError?.let { throw it }
+    }
+
+    private suspend fun ensureStartAllowed() {
+        currentCoroutineContext().ensureActive()
+        if (WatchdogManager.isUserStopRequested()) {
+            throw CancellationException("Server start cancelled by user stop")
+        }
     }
 
     private fun disableWirelessDebugging(context: Context?) {
@@ -155,12 +193,15 @@ object AdbStarter {
             ShizukuStateMachine.onStopRequested()
             val key = AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku")
             withContext(Dispatchers.IO) {
-                AdbClient("127.0.0.1", port, key).use { client ->
+                val stopContext = currentCoroutineContext()
+                AdbClient("127.0.0.1", port, key).useCancellable { client ->
                     client.connect()
+                    stopContext.ensureActive()
                     client.command("usb:")
                 }
             }
         }.onFailure {
+            if (it is CancellationException) throw it
             if (EnvironmentUtils.getAdbTcpPort() > 0) {
                 ShizukuStateMachine.update()
                 withContext(Dispatchers.Main) {

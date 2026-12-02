@@ -27,13 +27,13 @@ class AdbDialogFragment : DialogFragment() {
 
     private lateinit var binding: AdbDialogBinding
     private lateinit var adbMdns: AdbMdns
-    private val port = MutableLiveData<Int>()
+    private val endpoint = MutableLiveData<Pair<String, Int>>()
 
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         val context = requireContext()
         binding = AdbDialogBinding.inflate(layoutInflater)
         adbMdns = AdbMdns(context, AdbMdns.TLS_CONNECT) {
-            port.postValue(it.second)
+            endpoint.postValue(it)
         }
 
         val builder = MaterialAlertDialogBuilder(context).apply {
@@ -63,15 +63,16 @@ class AdbDialogFragment : DialogFragment() {
             SettingsPage.Developer.HighlightWirelessDebugging.launch(context)
         }
 
-        port.observe(this) {
-            if (it > 65535 || it < 1) return@observe
-            port.removeObservers(this)
-            startAndDismiss(it)
+        endpoint.observe(this) {
+            if (it.second > 65535 || it.second < 1) return@observe
+            endpoint.removeObservers(this)
+            startAndDismiss(it.first, it.second)
         }
     }
 
-    private fun startAndDismiss(port: Int) {
+    private fun startAndDismiss(host: String, port: Int) {
         val intent = Intent(context, StarterActivity::class.java).apply {
+            putExtra(StarterActivity.EXTRA_HOST, host)
             putExtra(StarterActivity.EXTRA_PORT, port)
         }
         requireContext().startActivity(intent)

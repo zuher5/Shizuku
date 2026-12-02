@@ -103,8 +103,9 @@ adb logcat -s WatchdogManager DeviceAwakeReceiver AdbNetworkObserver AdbStartWor
 
 ## 14. Watchdog service brought back after doze
 **Goal:** the foreground service itself does not stay dead after the platform killed it.
-- Confirm the watchdog is on, then let the device doze or force-stop the manager.
+- Confirm the watchdog is on, then let the device doze or use a system/OEM process-kill test. Do not use Android's **Force stop** action for this scenario.
 - **Expected:** on unlock, `DeviceAwakeReceiver: device unlocked, restarting the watchdog service`, and the watchdog notification returns.
+- **Force Stop is different:** Android deliberately suppresses app restart until the user explicitly opens the app again. After reopening, the enabled watchdog and heartbeat should be restored.
 
 ## 15. Wi-Fi returning re-arms recovery
 **Goal:** the exhausted ladder is reset when the network that the start needed comes back.
@@ -117,3 +118,36 @@ adb logcat -s WatchdogManager DeviceAwakeReceiver AdbNetworkObserver AdbStartWor
 - **Expected:** `WatchdogHeartbeat` runs periodically (min 15m), restarts `WatchdogService` if killed, and wakes watchdog to recover dead server.
 - **Expected:** on exiting doze (`DEVICE_IDLE_MODE_CHANGED`), `DeviceAwakeReceiver: exited doze` triggers recovery without requiring unlock.
 
+## 17. Watchdog survives service promotion failure
+**Goal:** a temporary foreground-service restriction does not permanently disable the watchdog.
+- Enable the watchdog and confirm its notification is visible.
+- Put the device into a state where Android rejects foreground-service promotion (for example, a restricted doze/background window), then let the watchdog process be killed.
+- **Expected:** the heartbeat remains enrolled, retries service promotion after the restriction ends, and the watchdog notification returns without opening the app.
+- **Expected:** disabling the watchdog from its notification cancels the heartbeat and prevents a later retry.
+
+## 18. Watchdog replaces a hung server without Binder stop
+**Goal:** a frozen server is replaced instead of blocking the recovery path.
+- Enable the watchdog and start Shizuku.
+- Freeze the server process:
+  ```sh
+  adb shell kill -STOP $(pidof shizuku_server)
+  ```
+- Wait for the watchdog to report an unhealthy/zombie server.
+- **Expected:** the watchdog starts a replacement through the configured root or ADB path; it does not remain stuck after the health-check timeout waiting for `exit()` from the frozen Binder.
+- **Expected:** the old frozen process does not become the new `RUNNING` state. Resume or kill the old process after confirming the replacement is active.
+
+## 19. Startup ownership and cancellation
+**Goal:** boot, watchdog and manual starts do not race, and cancellation does not leave a false STARTING state.
+- Start an ADB recovery while discovery or TLS negotiation is in progress.
+- Cancel the pending start or close the manual starter before the handshake completes.
+- **Expected:** the ADB socket closes, no late `shizuku_server` command is sent, and a subsequent manual start is accepted.
+- Trigger a manual start while an automatic start is pending.
+- **Expected:** only one start owns the coordinator; the other path either waits or exits without killing the successful server.
+
+## 20. Start on boot with watchdog enabled
+**Goal:** both independent boot features remain active.
+- Enable start on boot and the watchdog, then reboot.
+- Test once with Wi-Fi/ADB available at boot and once with Wi-Fi becoming available later.
+- **Expected:** the watchdog heartbeat is enrolled before the service is started; the server start worker waits/retries as needed and starts when the network/ADB path is ready.
+- Disable the watchdog while the server remains running.
+- **Expected:** only the watchdog service and heartbeat stop; the running server is not stopped.

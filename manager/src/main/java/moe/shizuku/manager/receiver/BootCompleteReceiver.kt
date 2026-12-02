@@ -10,6 +10,7 @@ import moe.shizuku.manager.adb.AdbArm
 import moe.shizuku.manager.service.WatchdogManager
 import moe.shizuku.manager.service.WatchdogService
 import moe.shizuku.manager.utils.ShizukuStateMachine
+import moe.shizuku.manager.worker.WatchdogHeartbeatWorker
 
 class BootCompleteReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -17,18 +18,19 @@ class BootCompleteReceiver : BroadcastReceiver() {
             intent.action != Intent.ACTION_LOCKED_BOOT_COMPLETED
         ) return
 
-        if (ShizukuStateMachine.isRunning()) {
-            // The server is already up: make sure the watchdog keeps running so
-            // a later death is still noticed.
-            if (ShizukuSettings.getWatchdog()) WatchdogService.start(context)
-            return
+        val startOnBoot = ShizukuSettings.getStartOnBoot(context)
+        if (startOnBoot) {
+            // Boot-start is an explicit start on the next reboot, including
+            // when a binder has already arrived before this broadcast.
+            WatchdogManager.clearUserStopRequest()
         }
 
-        if (!ShizukuSettings.getStartOnBoot(context)) return
+        if (WatchdogManager.shouldRunService()) {
+            WatchdogHeartbeatWorker.enqueue(context.applicationContext)
+            WatchdogService.start(context)
+        }
 
-        // The enabled boot-start preference is an explicit start request and
-        // overrides a manual stop persisted from the previous session.
-        WatchdogManager.clearUserStopRequest(context.applicationContext)
+        if (!startOnBoot || ShizukuStateMachine.isRunning()) return
 
         // Arm adbd before the start attempt, so wireless debugging is already
         // available when the worker looks for it. Both writes are idempotent.
@@ -39,8 +41,6 @@ class BootCompleteReceiver : BroadcastReceiver() {
         // ShizukuReceiverStarter owns the root/ADB branch and the permission
         // checks, so it stays the single entry point for a boot start.
         ShizukuReceiverStarter.start(context)
-
-        if (ShizukuSettings.getWatchdog()) WatchdogService.start(context)
 
         Log.i(AppConstants.TAG, "Boot start requested")
     }

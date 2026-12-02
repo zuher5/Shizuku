@@ -37,8 +37,10 @@ focuses on the reliability of the server lifecycle:
   3 s timeout, so a hung Binder transaction can neither block the caller nor
   pile up threads. A zombie server is stopped cleanly before a restart.
 - **Serialized recovery**: restarts are admitted under a single lock, spaced by
-  an exponential backoff (15 s → 30 s → 60 s → 120 s, at most 5 attempts) and
-  are only counted as successful after a health check passes.
+  an exponential backoff (15 s → 30 s → 60 s → 120 s). After five failed
+  attempts it pauses and resumes after a recovery window or when the device,
+  network, or watchdog service becomes available again; success requires a
+  health check.
 - **User stop and expected death**: a manual stop is remembered across restarts
   and is never undone by the watchdog, and an intentional restart is not
   reported as a crash.

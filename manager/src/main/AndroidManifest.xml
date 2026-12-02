@@ -246,18 +246,15 @@
         <receiver android:name=".receiver.NotifCancelReceiver" />
         <receiver android:name=".receiver.NotifRestoreReceiver" />
 
-        <!-- Another chance for the watchdog when the device wakes: recovery that
-             ran out of attempts during a long doze is stale, not broken. -->
+        <!-- Restore the watchdog after an update. Wake and power events are
+             registered dynamically by WatchdogService. -->
         <receiver
             android:name=".receiver.DeviceAwakeReceiver"
             android:directBootAware="true"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.USER_PRESENT" />
-                <action android:name="android.intent.action.SCREEN_ON" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                <action android:name="android.os.action.DEVICE_IDLE_MODE_CHANGED" />
-                <action android:name="android.os.action.POWER_SAVE_MODE_CHANGED" />
             </intent-filter>
         </receiver>
 

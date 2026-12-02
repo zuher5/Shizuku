@@ -9,9 +9,9 @@ import androidx.work.WorkerParameters
 import androidx.work.CoroutineWorker
 import java.util.concurrent.TimeUnit
 import moe.shizuku.manager.ktx.logi
+import moe.shizuku.manager.ktx.logw
 import moe.shizuku.manager.service.WatchdogManager
 import moe.shizuku.manager.service.WatchdogService
-import rikka.shizuku.Shizuku
 
 /**
  * Periodic safety net for the watchdog service.
@@ -23,12 +23,12 @@ import rikka.shizuku.Shizuku
  *
  * This worker runs at most once every [INTERVAL_MINUTES] minutes.  It does
  * two things:
- *   1. Revives the WatchdogService if it has been killed.
- *   2. Asks the watchdog to re-check the server if the binder is dead.
+ *   1. Retries starting/promoting WatchdogService, including after rejection.
+ *   2. Asks the watchdog to check server health and recover when needed.
  *
- * The work is registered from [WatchdogService.onCreate] and cancelled from
- * [WatchdogService.onDestroy] only when the service is intentionally stopped
- * (watchdog disabled or user requested stop).
+ * Application startup and preference changes enroll work before trying to
+ * launch the service. Explicit disable/stop paths cancel it; a stale invocation
+ * remains a no-op when the watchdog is no longer wanted.
  */
 class WatchdogHeartbeatWorker(
     context: Context,
@@ -44,6 +44,7 @@ class WatchdogHeartbeatWorker(
          */
         private const val INTERVAL_MINUTES = 15L
 
+        @JvmStatic
         fun enqueue(context: Context) {
             val request = PeriodicWorkRequestBuilder<WatchdogHeartbeatWorker>(
                 INTERVAL_MINUTES, TimeUnit.MINUTES
@@ -53,43 +54,44 @@ class WatchdogHeartbeatWorker(
                 .setConstraints(Constraints.NONE)
                 .build()
 
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                UNIQUE_WORK_NAME,
-                // KEEP: an existing enqueue from the previous WatchdogService
-                // lifecycle is fine; we do not want to reset the scheduling
-                // window on every start.
-                ExistingPeriodicWorkPolicy.KEEP,
-                request
-            )
+            try {
+                WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                    UNIQUE_WORK_NAME,
+                    // Preserve the scheduling window across process/service starts.
+                    ExistingPeriodicWorkPolicy.KEEP,
+                    request
+                )
+            } catch (e: IllegalStateException) {
+                // WorkManager is unavailable during direct boot. A later
+                // unlocked process/service start will retry enrollment.
+                logw("WatchdogHeartbeat: could not enroll work: ${e.message}")
+            }
         }
 
+        @JvmStatic
         fun cancel(context: Context) {
-            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME)
+            try {
+                WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME)
+            } catch (e: IllegalStateException) {
+                logw("WatchdogHeartbeat: could not cancel work: ${e.message}")
+            }
         }
     }
 
     override suspend fun doWork(): Result {
         if (!WatchdogManager.shouldRunService()) {
-            // Watchdog disabled or user stopped: cancel self so we do not
-            // keep firing after the work is no longer wanted.
-            cancel(applicationContext)
+            // Explicit stop/disable paths own cancellation. Cancelling this
+            // invocation here can overwrite its successful no-op result.
             return Result.success()
         }
 
-        // Revive the foreground service if it was killed.
-        if (!WatchdogService.isRunning()) {
-            logi("WatchdogHeartbeat: service not running, restarting")
-            WatchdogService.start(applicationContext)
-        }
+        // Retry promotion even when an earlier rejected promotion left the
+        // service marked running without its foreground notification.
+        logi("WatchdogHeartbeat: retrying watchdog service start")
+        WatchdogService.start(applicationContext)
 
-        // If the binder is still dead after the service is up, ask the watchdog
-        // to attempt a recovery.  This catches the case where the service was
-        // alive but ran out of attempts during a long doze; a fresh window (a
-        // new wake) is exactly the right moment to try again.
-        if (!Shizuku.pingBinder()) {
-            logi("WatchdogHeartbeat: binder dead, triggering recovery")
-            WatchdogManager.onDeviceAwake(applicationContext, "periodic heartbeat")
-        }
+        // The manager owns asynchronous, bounded health checks and recovery.
+        WatchdogManager.onDeviceAwake(applicationContext, "periodic heartbeat")
 
         return Result.success()
     }

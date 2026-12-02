@@ -39,7 +39,7 @@ object ShizukuStateMachine {
 
     init {
         registerListeners()
-        if (Shizuku.pingBinder()) {
+        if (isBinderAlive()) {
             state.set(State.RUNNING)
         }
     }
@@ -55,6 +55,9 @@ object ShizukuStateMachine {
     }
 
     fun get(): State = state.get()
+
+    /** Local Binder liveness only; remote responsiveness is checked by the watchdog. */
+    fun isBinderAlive(): Boolean = Shizuku.getBinder()?.isBinderAlive == true
 
     private fun transition(transform: (State) -> State) {
         var oldState: State
@@ -86,7 +89,7 @@ object ShizukuStateMachine {
      * crash.
      */
     fun onStartRequested() {
-        if (isRunning() || Shizuku.pingBinder()) {
+        if (isRunning() || isBinderAlive()) {
             WatchdogManager.expectDeath()
         }
         set(State.STARTING)
@@ -97,7 +100,7 @@ object ShizukuStateMachine {
      * with what the binder actually reports.
      */
     fun onStartFailed() {
-        set(if (Shizuku.pingBinder()) State.RUNNING else State.STOPPED)
+        set(if (isBinderAlive()) State.RUNNING else State.STOPPED)
     }
 
     /** Called before the server is stopped. */
@@ -139,7 +142,7 @@ object ShizukuStateMachine {
 
     /** Refreshes the state from the binder. */
     fun update(): State {
-        val currentState = if (Shizuku.pingBinder()) State.RUNNING else State.STOPPED
+        val currentState = if (isBinderAlive()) State.RUNNING else State.STOPPED
         set(currentState)
         return currentState
     }
@@ -166,24 +169,22 @@ object ShizukuStateMachine {
 
     /** Suspends until the server is running, or the timeout elapses. */
     suspend fun awaitRunning(timeoutMs: Long = 10_000L): Boolean {
-        if (isRunning() || Shizuku.pingBinder()) {
-            if (!isRunning()) set(State.RUNNING)
-            return true
-        }
+        // A live old Binder is not evidence that a replacement has started.
+        if (isRunning()) return true
         return withTimeoutOrNull(timeoutMs) {
             asFlow().first { it == State.RUNNING }
             true
-        } ?: (isRunning() || Shizuku.pingBinder())
+        } ?: isRunning()
     }
 
     /** Suspends until the server stopped, or the timeout elapses. */
     suspend fun awaitStopped(timeoutMs: Long = 5_000L): Boolean {
-        if (isDead() && !Shizuku.pingBinder()) {
+        if (!isBinderAlive()) {
             return true
         }
         return withTimeoutOrNull(timeoutMs) {
             asFlow().first { it == State.STOPPED || it == State.CRASHED }
             true
-        } ?: (isDead() || !Shizuku.pingBinder())
+        } ?: !isBinderAlive()
     }
 }

@@ -9,26 +9,20 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.viewModelScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.topjohnwu.superuser.CallbackList
 import com.topjohnwu.superuser.Shell
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import javax.net.ssl.SSLProtocolException
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import moe.shizuku.manager.AppConstants.EXTRA
 import moe.shizuku.manager.R
 import moe.shizuku.manager.adb.AdbKeyException
 import moe.shizuku.manager.adb.AdbStarter
 import moe.shizuku.manager.app.AppBarActivity
+import moe.shizuku.manager.service.ServerStartCoordinator
 import moe.shizuku.manager.service.WatchdogManager
-import moe.shizuku.manager.utils.ShizukuStateMachine
 import moe.shizuku.manager.databinding.StarterActivityBinding
 import rikka.lifecycle.Resource
 import rikka.lifecycle.Status
@@ -92,7 +86,7 @@ class StarterActivity : AppBarActivity() {
             hasStarted = true
             viewModel.start(
                 intent.getBooleanExtra(EXTRA_IS_ROOT, false),
-                intent.getIntExtra(EXTRA_PORT, 0)
+                intent.getStringExtra(EXTRA_HOST) to intent.getIntExtra(EXTRA_PORT, 0)
             )
         }
     }
@@ -100,6 +94,7 @@ class StarterActivity : AppBarActivity() {
     companion object {
 
         const val EXTRA_IS_ROOT = "$EXTRA.IS_ROOT"
+        const val EXTRA_HOST = "$EXTRA.HOST"
         const val EXTRA_PORT = "$EXTRA.PORT"
     }
 }
@@ -114,13 +109,12 @@ class ViewModel(application: Application) : AndroidViewModel(application) {
     val output = _output as LiveData<Resource<StringBuilder>>
 
     private val handler = CoroutineExceptionHandler { _, throwable ->
-        ShizukuStateMachine.update()
         log(error = throwable)
     }
 
     private var started = false
 
-    fun start(root: Boolean, port: Int) {
+    fun start(root: Boolean, endpoint: Pair<String?, Int>) {
         if (started) return
         started = true
 
@@ -128,9 +122,16 @@ class ViewModel(application: Application) : AndroidViewModel(application) {
         WatchdogManager.clearUserStopRequest(appContext)
 
         viewModelScope.launch(handler) {
-            if (root) startRoot()
-            else AdbStarter.startAdb(appContext, port, { log(it) })
-            Starter.waitForBinder({ log(it) })
+            ServerStartCoordinator.run(appContext, forceRestart = true) {
+                if (root) startRoot()
+                else AdbStarter.startAdb(
+                    appContext,
+                    endpoint.second,
+                    { log(it) },
+                    endpoint.first ?: "127.0.0.1"
+                )
+                Starter.waitForBinder({ log(it) })
+            }
         }
     }
 
@@ -144,33 +145,14 @@ class ViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun startRoot() {
         log("Starting with root...\n")
-
-        return withContext(Dispatchers.IO) {
-            if (!Shell.getShell().isRoot) {
-                // Try again just in case
-                Shell.getCachedShell()?.close()
-
-                if (!Shell.getShell().isRoot) {
-                    Shell.getCachedShell()?.close()
-                    throw NotRootedException()
-                }
-            }
-
-            ShizukuStateMachine.onStartRequested()
-            suspendCancellableCoroutine { cont ->
-                Shell.cmd(Starter.internalCommand)
-                    .to(object : CallbackList<String?>() {
-                        override fun onAddElement(s: String?) { s?.let { log(it) } }
-                    })
-                    .submit {
-                        if (it.isSuccess) {
-                            cont.resume(Unit)
-                        } else {
-                            cont.resumeWithException(Exception("Failed to start with root"))
-                        }
-                    }
-            }
+        try {
+            RootStarter.start(appContext)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            if (Shell.getCachedShell()?.isRoot == false) throw NotRootedException()
+            throw e
         }
     }
-    
+
 }

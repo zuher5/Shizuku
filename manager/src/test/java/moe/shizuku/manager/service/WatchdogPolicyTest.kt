@@ -110,6 +110,17 @@ class WatchdogPolicyTest {
     }
 
     @Test
+    fun agedOutBackoffCannotStealAnActiveRecovery() {
+        val result = evaluate(
+            attempts = WatchdogPolicy.MAX_RECOVERY_ATTEMPTS,
+            now = WatchdogPolicy.EXHAUSTED_RESET_INTERVAL_MS + 20_000L,
+            lastRestartAttemptMs = 1L,
+            isRestartInProgress = true
+        )
+        assertEquals(WatchdogPolicy.AdmissionResult.Skipped("already in progress"), result)
+    }
+
+    @Test
     fun backoffGrowsWithEveryFailedAttempt() {
         assertEquals(15_000L, WatchdogPolicy.getRequiredCooldown(0))
         assertEquals(15_000L, WatchdogPolicy.getRequiredCooldown(1))

@@ -3,17 +3,16 @@ package moe.shizuku.manager
 import android.app.Application
 import android.content.Context
 import android.os.Build
-import android.util.Log
 import androidx.appcompat.app.AppCompatDelegate
 import com.topjohnwu.superuser.Shell
 import moe.shizuku.manager.ktx.logd
+import moe.shizuku.manager.service.WatchdogManager
 import moe.shizuku.manager.service.WatchdogService
-import moe.shizuku.manager.utils.ShizukuStateMachine
 import moe.shizuku.manager.worker.AdbNetworkObserver
+import moe.shizuku.manager.worker.WatchdogHeartbeatWorker
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import rikka.core.util.BuildUtils.atLeast30
 import rikka.material.app.LocaleDelegate
-import rikka.shizuku.Shizuku
 
 class ShizukuApplication : Application() {
 
@@ -44,7 +43,17 @@ class ShizukuApplication : Application() {
         LocaleDelegate.defaultLocale = ShizukuSettings.getLocale()
         AppCompatDelegate.setDefaultNightMode(ShizukuSettings.getNightMode())
 
-        if(ShizukuSettings.getWatchdog()) WatchdogService.start(context)
+        // Always install the persisted-stop and late-binder guards, including
+        // when the watchdog preference is disabled.
+        WatchdogManager.init(context)
+        if (WatchdogManager.shouldRunService()) {
+            // Enroll before starting: Android may reject a background FGS start
+            // without ever creating the service that normally enrolls this work.
+            WatchdogHeartbeatWorker.enqueue(context)
+            WatchdogService.start(context)
+        } else {
+            WatchdogHeartbeatWorker.cancel(context)
+        }
     }
 
     override fun onCreate() {

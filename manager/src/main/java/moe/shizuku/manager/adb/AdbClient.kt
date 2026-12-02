@@ -18,11 +18,16 @@ import rikka.core.util.BuildUtils
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.IOException
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.net.InetSocketAddress
 import javax.net.ssl.SSLSocket
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 private const val TAG = "AdbClient"
 
@@ -32,6 +37,8 @@ private const val SOCKET_TIMEOUT_MS = 15_000
 class AdbClient(private val host: String, private val port: Int, private val key: AdbKey) : Closeable {
 
     private lateinit var socket: Socket
+    private val socketLock = Any()
+    private var closed = false
     private lateinit var plainInputStream: DataInputStream
     private lateinit var plainOutputStream: DataOutputStream
 
@@ -44,8 +51,26 @@ class AdbClient(private val host: String, private val port: Int, private val key
     private val inputStream get() = if (useTls) tlsInputStream else plainInputStream
     private val outputStream get() = if (useTls) tlsOutputStream else plainOutputStream
 
+    /** Close the transport immediately when its owning coroutine is cancelled. */
+    suspend fun <T> useCancellable(block: (AdbClient) -> T): T = withContext(Dispatchers.IO) {
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { close() }
+            try {
+                cont.context.ensureActive()
+                cont.resumeWith(Result.success(block(this@AdbClient)))
+            } catch (e: Throwable) {
+                cont.resumeWith(Result.failure(e))
+            } finally {
+                close()
+            }
+        }
+    }
+
     fun connect() {
-        socket = Socket()
+        synchronized(socketLock) {
+            checkOpen()
+            socket = Socket()
+        }
         // A read that never completes would hang the caller (and the worker
         // that owns it) forever, so every socket carries a read timeout.
         socket.soTimeout = SOCKET_TIMEOUT_MS
@@ -65,7 +90,14 @@ class AdbClient(private val host: String, private val port: Int, private val key
             write(A_STLS, A_STLS_VERSION, 0)
 
             val sslContext = key.sslContext
-            tlsSocket = sslContext.socketFactory.createSocket(socket, host, port, true) as SSLSocket
+            val secureSocket = sslContext.socketFactory.createSocket(socket, host, port, true) as SSLSocket
+            synchronized(socketLock) {
+                if (closed) {
+                    secureSocket.close()
+                    throw IOException("ADB client is closed")
+                }
+                tlsSocket = secureSocket
+            }
             tlsSocket.soTimeout = SOCKET_TIMEOUT_MS
             tlsSocket.startHandshake()
             Log.d(TAG, "Handshake succeeded.")
@@ -131,6 +163,7 @@ class AdbClient(private val host: String, private val port: Int, private val key
     private fun write(command: Int, arg0: Int, arg1: Int, data: String) = write(AdbMessage(command, arg0, arg1, data))
 
     private fun write(message: AdbMessage) {
+        synchronized(socketLock) { checkOpen() }
         outputStream.write(message.toByteArray())
         outputStream.flush()
         Log.d(TAG, "write ${message.toStringShort()}")
@@ -160,33 +193,20 @@ class AdbClient(private val host: String, private val port: Int, private val key
         return message
     }
 
-    override fun close() {
-        try {
-            plainInputStream.close()
-        } catch (e: Throwable) {
-        }
-        try {
-            plainOutputStream.close()
-        } catch (e: Throwable) {
-        }
-        try {
-            socket.close()
-        } catch (e: Exception) {
-        }
+    private fun checkOpen() {
+        if (closed) throw IOException("ADB client is closed")
+    }
 
-        if (useTls) {
-            try {
-                tlsInputStream.close()
-            } catch (e: Throwable) {
-            }
-            try {
-                tlsOutputStream.close()
-            } catch (e: Throwable) {
-            }
-            try {
-                tlsSocket.close()
-            } catch (e: Exception) {
-            }
+    override fun close() {
+        val sockets = synchronized(socketLock) {
+            if (closed) return
+            closed = true
+            Pair(if (::socket.isInitialized) socket else null,
+                if (::tlsSocket.isInitialized) tlsSocket else null)
         }
+        // Close the raw socket first to unblock reads and TLS handshakes, even
+        // when cancellation races TLS setup before useTls becomes true.
+        runCatching { sockets.first?.close() }
+        runCatching { sockets.second?.close() }
     }
 }
